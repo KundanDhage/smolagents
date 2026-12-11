@@ -642,6 +642,8 @@ You have been provided with these additional arguments, that you can access dire
         self, task, is_first_step: bool, step: int
     ) -> Generator[ChatMessageStreamDelta | PlanningStep]:
         start_time = time.time()
+        input_tokens, output_tokens = 0, 0
+        has_token_usage = False
         if is_first_step:
             input_messages = [
                 ChatMessage(
@@ -660,21 +662,22 @@ You have been provided with these additional arguments, that you can access dire
             if self.stream_outputs and hasattr(self.model, "generate_stream"):
                 plan_message_content = ""
                 output_stream = self.model.generate_stream(input_messages, stop_sequences=["<end_plan>"])  # type: ignore
-                input_tokens, output_tokens = 0, 0
                 with Live("", console=self.logger.console, vertical_overflow="visible") as live:
                     for event in output_stream:
                         if event.content is not None:
                             plan_message_content += event.content
                             live.update(Markdown(plan_message_content))
-                            if event.token_usage:
-                                input_tokens = event.token_usage.input_tokens
-                                output_tokens += event.token_usage.output_tokens
+                        # Observe usage independently of content so usage-only terminal deltas count.
+                        if event.token_usage is not None:
+                            has_token_usage = True
+                            input_tokens = event.token_usage.input_tokens
+                            output_tokens += event.token_usage.output_tokens
                         yield event
             else:
                 plan_message = self.model.generate(input_messages, stop_sequences=["<end_plan>"])
                 plan_message_content = plan_message.content
-                input_tokens, output_tokens = 0, 0
-                if plan_message.token_usage:
+                if plan_message.token_usage is not None:
+                    has_token_usage = True
                     input_tokens = plan_message.token_usage.input_tokens
                     output_tokens = plan_message.token_usage.output_tokens
             plan = textwrap.dedent(
@@ -715,7 +718,6 @@ You have been provided with these additional arguments, that you can access dire
             input_messages = [plan_update_pre] + memory_messages + [plan_update_post]
             if self.stream_outputs and hasattr(self.model, "generate_stream"):
                 plan_message_content = ""
-                input_tokens, output_tokens = 0, 0
                 with Live("", console=self.logger.console, vertical_overflow="visible") as live:
                     for event in self.model.generate_stream(
                         input_messages,
@@ -724,15 +726,17 @@ You have been provided with these additional arguments, that you can access dire
                         if event.content is not None:
                             plan_message_content += event.content
                             live.update(Markdown(plan_message_content))
-                            if event.token_usage:
-                                input_tokens = event.token_usage.input_tokens
-                                output_tokens += event.token_usage.output_tokens
+                        # Observe usage independently of content so usage-only terminal deltas count.
+                        if event.token_usage is not None:
+                            has_token_usage = True
+                            input_tokens = event.token_usage.input_tokens
+                            output_tokens += event.token_usage.output_tokens
                         yield event
             else:
                 plan_message = self.model.generate(input_messages, stop_sequences=["<end_plan>"])
                 plan_message_content = plan_message.content
-                input_tokens, output_tokens = 0, 0
-                if plan_message.token_usage:
+                if plan_message.token_usage is not None:
+                    has_token_usage = True
                     input_tokens = plan_message.token_usage.input_tokens
                     output_tokens = plan_message.token_usage.output_tokens
             plan = textwrap.dedent(
@@ -744,7 +748,9 @@ You have been provided with these additional arguments, that you can access dire
             model_input_messages=input_messages,
             plan=plan,
             model_output_message=ChatMessage(role=MessageRole.ASSISTANT, content=plan_message_content),
-            token_usage=TokenUsage(input_tokens=input_tokens, output_tokens=output_tokens),
+            token_usage=(
+                TokenUsage(input_tokens=input_tokens, output_tokens=output_tokens) if has_token_usage else None
+            ),
             timing=Timing(start_time=start_time, end_time=time.time()),
         )
 

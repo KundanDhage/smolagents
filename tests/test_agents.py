@@ -60,6 +60,7 @@ from smolagents.memory import (
 )
 from smolagents.models import (
     ChatMessage,
+    ChatMessageStreamDelta,
     ChatMessageToolCall,
     ChatMessageToolCallFunction,
     InferenceClientModel,
@@ -968,6 +969,100 @@ class TestRunResult:
             assert result.timing.duration > 0
         else:
             assert isinstance(result, str)
+
+
+class TestPlanningStepTokenUsage:
+    """Missing planning usage must stay None; reported zeros must stay TokenUsage(0, 0)."""
+
+    @pytest.mark.parametrize("stream_outputs", [False, True])
+    @pytest.mark.parametrize("is_first_step", [False, True])
+    def test_missing_planning_usage_stays_none(self, stream_outputs, is_first_step):
+        class NoUsageModel(Model):
+            def generate(self, messages, **kwargs):
+                return ChatMessage(role=MessageRole.ASSISTANT, content="Answer directly.", token_usage=None)
+
+            def generate_stream(self, messages, **kwargs):
+                yield ChatMessageStreamDelta(content="Answer directly.", token_usage=None)
+
+        agent = ToolCallingAgent(
+            tools=[], model=NoUsageModel(), stream_outputs=stream_outputs, verbosity_level=LogLevel.OFF
+        )
+        agent.task = "Answer the question"
+        plan = list(agent._generate_planning_step(agent.task, is_first_step=is_first_step, step=1))[-1]
+        assert isinstance(plan, PlanningStep)
+        assert plan.token_usage is None
+
+    @pytest.mark.parametrize("stream_outputs", [False, True])
+    @pytest.mark.parametrize("is_first_step", [False, True])
+    def test_explicit_zero_planning_usage_is_preserved(self, stream_outputs, is_first_step):
+        class ZeroUsageModel(Model):
+            def generate(self, messages, **kwargs):
+                return ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="Answer directly.",
+                    token_usage=TokenUsage(input_tokens=0, output_tokens=0),
+                )
+
+            def generate_stream(self, messages, **kwargs):
+                yield ChatMessageStreamDelta(
+                    content="Answer directly.", token_usage=TokenUsage(input_tokens=0, output_tokens=0)
+                )
+
+        agent = ToolCallingAgent(
+            tools=[], model=ZeroUsageModel(), stream_outputs=stream_outputs, verbosity_level=LogLevel.OFF
+        )
+        agent.task = "Answer the question"
+        plan = list(agent._generate_planning_step(agent.task, is_first_step=is_first_step, step=1))[-1]
+        assert isinstance(plan, PlanningStep)
+        assert plan.token_usage == TokenUsage(input_tokens=0, output_tokens=0)
+
+    @pytest.mark.parametrize("is_first_step", [False, True])
+    def test_streaming_usage_only_terminal_delta_is_recorded(self, is_first_step):
+        class UsageOnlyTerminalModel(Model):
+            def generate(self, messages, **kwargs):
+                return ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="Answer directly.",
+                    token_usage=TokenUsage(input_tokens=100, output_tokens=3),
+                )
+
+            def generate_stream(self, messages, **kwargs):
+                yield ChatMessageStreamDelta(content="Answer directly.", token_usage=None)
+                yield ChatMessageStreamDelta(content=None, token_usage=TokenUsage(input_tokens=100, output_tokens=3))
+
+        agent = ToolCallingAgent(
+            tools=[], model=UsageOnlyTerminalModel(), stream_outputs=True, verbosity_level=LogLevel.OFF
+        )
+        agent.task = "Answer the question"
+        plan = list(agent._generate_planning_step(agent.task, is_first_step=is_first_step, step=1))[-1]
+        assert isinstance(plan, PlanningStep)
+        assert plan.token_usage == TokenUsage(input_tokens=100, output_tokens=3)
+
+    def test_run_result_token_usage_none_when_planning_usage_missing(self):
+        class PlanningWithoutUsageModel(FakeLLMModel):
+            def generate(self, prompt, tools_to_call_from=None, **kwargs):
+                if kwargs.get("stop_sequences") == ["<end_plan>"]:
+                    return ChatMessage(
+                        role=MessageRole.ASSISTANT,
+                        content="Return the final answer directly.",
+                        token_usage=None,
+                    )
+                return super().generate(prompt, tools_to_call_from=tools_to_call_from, **kwargs)
+
+        agent = ToolCallingAgent(
+            tools=[],
+            model=PlanningWithoutUsageModel(),
+            planning_interval=1,
+            max_steps=1,
+            return_full_result=True,
+            verbosity_level=LogLevel.OFF,
+        )
+        result = agent.run("Fake task")
+        assert isinstance(result, RunResult)
+        assert result.token_usage is None
+        planning_steps = [step for step in agent.memory.steps if isinstance(step, PlanningStep)]
+        assert len(planning_steps) == 1
+        assert planning_steps[0].token_usage is None
 
 
 class TestMultiStepAgent:
